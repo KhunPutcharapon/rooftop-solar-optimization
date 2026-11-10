@@ -1,0 +1,12 @@
+# Python cache (สร้างใหม่อัตโนมัติทุกครั้งที่รัน)
+__pycache__/
+*.pyc
+
+# ไฟล์ระบบของ macOS / editor
+.DS_Store
+.vscode/
+.idea/
+
+# virtual environment (ถ้ามี)
+venv/
+.venv/
