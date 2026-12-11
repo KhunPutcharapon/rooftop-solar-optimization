@@ -1,20 +1,27 @@
 """
-solvers/greedy.py — Greedy: เลือกแผงที่ครอบช่องแสงดีมากที่สุดทีละแผงจนครบ p แผง
+solvers/greedy.py — Greedy: วางทีละแผงในตำแหน่งที่ทำให้ NPV เพิ่มมากที่สุด แล้วเลือกจำนวนแผงที่ NPV สูงสุด
 
-ใช้เป็น (1) ตัวเทียบขั้นต่ำ และ (2) คำตอบเริ่มต้นของ SA (ตาม proposal)
+ใช้เป็น (1) ตัวเทียบขั้นต่ำ และ (2) คำตอบเริ่มต้นของ SA / Tabu / GA / ALNS
+
+NPV ที่เพิ่มเมื่อวางแผง p เพิ่ม 1 แผง
+    ΔNPV(p) = รายได้(E + e_p) − รายได้(E) − ค่าแผง − Δค่า inverter − 2,300 · ΔR(p)
+    ΔR(p) = จำนวนแถวรางที่เปลี่ยนไป:
+        ไม่มีแผงแนวเดียวกันชิดซ้าย/ขวา -> เริ่มแถวใหม่        ΔR = +1
+        มีชิดข้างเดียว                -> ต่อแถวเดิม          ΔR =  0
+        มีชิดทั้งสองข้าง               -> เชื่อม 2 แถวเป็น 1  ΔR = −1
+    -> แผงที่ "ต่อแถวเดิม" ได้เปรียบแผงที่ต้องเริ่มแถวใหม่ แม้ผลิตไฟเท่ากัน
 
 ขั้นตอน
-    1. เรียง candidate ตาม coverage จากมากไปน้อย
-    2. ไล่จากตัวแรก: ถ้าแผงนี้ยังไม่ถูกตัดทิ้ง -> วาง แล้วตัดแผงที่ทับกับมันทิ้งทั้งหมด
-    3. หยุดเมื่อวางครบ p แผง หรือไม่มีแผงเหลือให้วาง
+    1. ทุกรอบ คำนวณ ΔNPV ของทุก candidate ที่ยังวางได้ เลือกตัวที่ ΔNPV สูงสุด
+       (เท่ากัน -> แถวบนก่อน ซ้ายก่อน)
+    2. ถ้าวางแล้ว "ทุกแผงยังเดินถึงได้" -> วาง แล้วตัดแผงที่ทับกับมันทิ้ง
+       ถ้าทางเดินขาด -> ตัด candidate นี้ทิ้ง แล้วลองตัวที่ดีรองลงมา
+    3. บันทึก NPV หลังวางแต่ละแผง -> ได้เส้น NPV เทียบจำนวนแผง
+    4. วางต่อจนไม่มีแผงเหลือ หรือไฟรวมเกิน L + เพดานขายคืน (เกินนี้ไม่มีรายได้เพิ่ม)
+    5. คืนคำตอบ = แผง k แผงแรก โดย k = จำนวนที่ NPV สูงสุด
+       (ตัดแผงท้าย ๆ ออกไม่ทำให้ทางเดินขาด เพราะช่องว่างมีแต่เพิ่มขึ้น)
 
-หมายเหตุ
-    - coverage ของแผงไม่เปลี่ยนหลังวางแผงอื่น (เพราะห้ามทับกัน) ดังนั้น "เรียงครั้งเดียวแล้วไล่"
-      ให้ผลเหมือนกับ "ทุกรอบหาแผงที่ดีที่สุดใหม่" แต่เร็วกว่ามาก
-    - ถ้า coverage เท่ากัน จะเลือกตามลำดับที่ generate_candidates สร้าง (แถวบนก่อน, ซ้ายก่อน,
-      แนวตั้งก่อน) เพราะ sort ของ Python เป็นแบบ stable -> ผลเหมือนเดิมทุกครั้ง ไม่มีความสุ่ม
-    - จุดอ่อน: เลือกแผงที่ดีที่สุด "ตอนนี้" โดยไม่มองผลระยะยาว อาจทิ้งช่องว่างเล็ก ๆ ที่แผงอื่น
-      วางไม่ลง -> บางหลังคาวางได้น้อยกว่า p_max (เช่น seed 101 วางได้ 51 จาก 61 แผง)
+ไม่มีความสุ่ม: รันซ้ำได้ผลเดิมทุกครั้ง
 
 รัน test: python3 -m solvers.greedy   (รันจากโฟลเดอร์ rooftop-solar-optimization)
 """
@@ -24,88 +31,144 @@ import time
 
 import numpy as np
 
-from candidates import Panel       # ข้อมูลแผง (มี coverage = คะแนนของแผง)
-from solvers import SolveResult    # รูปแบบผลลัพธ์กลางของทุก solver
+from candidates import Panel
+from economics import PANEL_KWP, EconParams, inverter_cost, npv, revenue
+from solvers import SolveResult
+from walkway import WalkwayChecker
 
 
-# =============================================================================
-# solve — Greedy หลัก
-# =============================================================================
-def solve(roof: np.ndarray, cands: list[Panel], conflicts: list[set[int]], p: int) -> SolveResult:
+def run_neighbors(cands: list[Panel]) -> tuple[list[int], list[int]]:
+    """left[i] / right[i] = index ของ candidate แนวเดียวกันที่ชิดซ้าย / ขวาพอดี (-1 = ไม่มี)"""
+    index = {(p.r, p.c, p.h, p.w): i for i, p in enumerate(cands)}
+    left = [index.get((p.r, p.c - p.w, p.h, p.w), -1) for p in cands]
+    right = [index.get((p.r, p.c + p.w, p.h, p.w), -1) for p in cands]
+    return left, right
+
+
+def solve(roof: np.ndarray, cands: list[Panel], conflicts: list[set[int]], prm: EconParams,
+          checker: WalkwayChecker | None = None, max_panels: int | None = None) -> SolveResult:
     """
-    roof      : grid หลังคา (ไม่ได้ใช้ตรง ๆ แต่รับไว้ให้หน้าตาเหมือน solver อื่น)
-    cands     : candidate ทั้งหมดจาก candidates.py
-    conflicts : conflicts[i] = แผงที่ทับกับแผง i (จาก conflict.build_conflicts)
-    p         : จำนวนแผงสูงสุดที่วางได้
-    คืนค่า    : SolveResult (แผงที่เลือก, Z, เวลา)
+    roof       : grid หลังคา
+    cands      : candidate ทั้งหมดจาก candidates.py
+    conflicts  : conflicts[i] = แผงที่ทับกับแผง i (จาก conflict.build_conflicts)
+    prm        : พารามิเตอร์เศรษฐศาสตร์ของหลังคาขนาดนี้ (economics.PARAMS[n])
+    max_panels : ถ้าใส่ -> วางต่อจนครบเท่านี้ (ไว้วาดเส้น NPV ยาวกว่าจุดหยุดปกติ)
     """
-    t0 = time.perf_counter()                    # เริ่มจับเวลา (เกณฑ์ประเมินข้อ 2)
+    t0 = time.perf_counter()
+    checker = checker or WalkwayChecker(roof)
+    nc = len(cands)
+    energy_of = np.array([p.energy for p in cands])
+    left, right = run_neighbors(cands)
+    left = np.array(left)
+    right = np.array(right)
+    e_stop = prm.load_kwh + prm.export_cap_kwh
 
-    # ---- ① เรียง index ของ candidate ตาม coverage จากมากไปน้อย
-    #        ใส่เครื่องหมายลบ (-coverage) เพื่อให้ sort เรียงจากมากไปน้อย
-    #        coverage เท่ากัน -> คงลำดับเดิม (stable sort) -> ผลเหมือนเดิมทุกครั้ง
-    order = sorted(range(len(cands)), key=lambda i: -cands[i].coverage)
+    alive = np.ones(nc, dtype=bool)          # ยังวางได้ (ไม่ทับแผงเดิม และยังไม่ถูกตัดทิ้ง)
+    placed = np.zeros(nc, dtype=bool)
+    occupied = np.zeros(roof.shape, dtype=bool)
+    chosen: list[Panel] = []
+    energy, runs = 0.0, 0
+    curve = [(0, 0.0, 0.0, 0)]
 
-    # blocked[i] = True แปลว่าแผง i ทับกับแผงที่วางไปแล้ว -> ห้ามวาง
-    blocked = [False] * len(cands)
-    chosen: list[Panel] = []                    # แผงที่เลือกวาง
-
-    # ---- ② ไล่วางทีละแผง จากแผงคะแนนสูงสุดลงมา
-    for i in order:
-        if len(chosen) == p:                    # วางครบ p แผงแล้ว -> หยุด
+    while alive.any():
+        n = len(chosen)
+        if max_panels is not None and n >= max_panels:
             break
-        if blocked[i]:                          # ทับกับแผงที่วางไปแล้ว -> ข้าม
-            continue
+        if max_panels is None and energy >= e_stop:
+            break
+        # ---- ΔNPV ของทุก candidate (คำนวณพร้อมกันด้วย numpy)
+        rev_now = revenue(energy, prm)
+        d_rev = _revenue_after(energy, energy_of, prm) - rev_now
+        d_inv = inverter_cost(PANEL_KWP * (n + 1), prm) - inverter_cost(PANEL_KWP * n, prm)
+        has_l = (left >= 0) & placed[np.maximum(left, 0)]
+        has_r = (right >= 0) & placed[np.maximum(right, 0)]
+        d_runs = 1 - has_l.astype(int) - has_r.astype(int)
+        gain = d_rev - prm.cost_panel - d_inv - prm.cost_run * d_runs
+        gain[~alive] = -np.inf
 
-        chosen.append(cands[i])                 # วางแผงนี้
+        # ---- ลองตัวที่ดีที่สุดก่อน ถ้าทางเดินขาดก็ตัดทิ้งแล้วลองตัวถัดไป
+        accepted = False
+        for i in np.argsort(-gain, kind="stable"):
+            if not np.isfinite(gain[i]):
+                break
+            p = cands[i]
+            occupied[p.r:p.r2, p.c:p.c2] = True
+            if checker.check(chosen + [p], occupied)[0]:
+                accepted = True
+                break
+            occupied[p.r:p.r2, p.c:p.c2] = False
+            alive[i] = False
+        if not accepted:
+            break
 
-        # ตัดแผงที่ทับกับแผงนี้ทิ้งทั้งหมด
-        # ใช้ conflicts ที่คำนวณไว้ล่วงหน้า -> ไม่ต้องเทียบกับทุกแผงที่วางไปแล้ว
+        chosen.append(p)
+        placed[i] = True
+        energy += p.energy
+        runs += int(d_runs[i])
+        alive[i] = False
         for j in conflicts[i]:
-            blocked[j] = True
+            alive[j] = False
+        curve.append((len(chosen), npv(len(chosen), energy, prm, runs), energy, runs))
 
-    # ---- ③ คืนผล (ถ้าแผงหมดก่อนครบ p ก็คืนเท่าที่วางได้ ซึ่งยังถูกเงื่อนไข ≤ p)
+    # ---- เลือกจำนวนแผงที่ NPV สูงสุด (curve[k] = ผลเมื่อวาง k แผงแรก)
+    best_k = max(range(len(curve)), key=lambda k: curve[k][1])
     return SolveResult(
-        panels=chosen,
-        objective=sum(pn.coverage for pn in chosen),   # Z = ผลรวม coverage
+        panels=chosen[:best_k],
+        objective=curve[best_k][1],
+        energy=curve[best_k][2],
         time_s=time.perf_counter() - t0,
         status="done",
+        curve=curve,
     )
 
 
+def _revenue_after(energy: float, energy_of: np.ndarray, prm: EconParams) -> np.ndarray:
+    """รายได้(E + e_i) ของทุก candidate พร้อมกัน (economics.revenue แบบ vectorized)"""
+    from economics import _annuity
+    e = energy + energy_of
+    s = np.minimum(e, prm.load_kwh)
+    b = np.minimum(np.maximum(e - prm.load_kwh, 0.0), prm.export_cap_kwh)
+    return (prm.price_self * s * _annuity(prm.discount, prm.years)
+            + prm.price_export * b * _annuity(prm.discount, min(prm.export_years, prm.years)))
+
+
 # =============================================================================
-# Test — รันด้วย: python3 -m solvers.greedy  (จากโฟลเดอร์ rooftop-solar-optimization)
+# Test — รันด้วย: python3 -m solvers.greedy
 # =============================================================================
 if __name__ == "__main__":
     from candidates import generate_candidates
     from conflict import build_conflicts
-    from evaluate import coverage_percent, is_feasible
+    from economics import PANEL_KWH_FULL, PARAMS
+    from evaluate import count_runs, is_feasible, objective
     from rooftop import ROOF_TYPES, generate_instance, make_rect_roof
 
-    # Test 1: 6x6 แสงดีทั้งหมด ไม่จำกัด p -> greedy ต้องวางเต็มได้ 6 แผง = 36 ช่อง
-    roof = make_rect_roof(6)
+    # Test 1: หลังคาเล็ก 10x10 บ้าน -> ทุกแผงไม่โดนเงา NPV เพิ่มตลอด -> วางให้มากที่สุดที่ทางเดินยอม
+    roof = make_rect_roof(10)
     cands = generate_candidates(roof)
-    res = solve(roof, cands, build_conflicts(cands), p=100)
-    assert res.objective == 36 and len(res.panels) == 6
-    print("Test 1 ผ่าน: หลังคา 6x6 วางเต็มได้ 6 แผง")
+    res = solve(roof, cands, build_conflicts(cands), PARAMS[20])
+    ok, why = is_feasible(res.panels, roof)
+    assert ok, why
+    assert abs(res.objective - objective(res.panels, PARAMS[20])) < 1e-6
+    print(f"Test 1 ผ่าน: หลังคา 10x10 วาง {len(res.panels)} แผง NPV {res.objective:,.0f} บาท")
 
-    # Test 2: ต้องไม่เกิน p และเลือกแผงคะแนนสูงก่อน
-    res = solve(roof, cands, build_conflicts(cands), p=2)
-    assert len(res.panels) == 2 and res.objective == 12
-    print("Test 2 ผ่าน: p = 2 วาง 2 แผง ได้ Z = 12")
+    # Test 2: NPV ของคำตอบต้องเป็นค่าสูงสุดบนเส้น curve
+    assert res.objective == max(c[1] for c in res.curve)
+    print("Test 2 ผ่าน: คืนจำนวนแผงที่ NPV สูงสุดบนเส้น")
 
-    # Test 3: รันซ้ำต้องได้ผลเดิม (ไม่มีความสุ่ม) และคำตอบต้องผ่าน evaluate ทุกหลังคา
-    #         ใช้ p ใหญ่มาก ๆ เพื่อดูว่า greedy วางได้มากสุดกี่แผงก่อนแผงหมด
-    print("\nGreedy บนหลังคาทดลอง (p = จำนวนมาก ๆ เพื่อดูว่าวางได้กี่แผง):")
+    # Test 3: หลังคาทดลองทุกแบบ -> ผ่าน is_feasible และรันซ้ำได้ผลเดิม
+    print("\nGreedy บนหลังคาทดลอง:")
     for code, (shape, n) in ROOF_TYPES.items():
         roof, seed = generate_instance(code, 1)
         cands = generate_candidates(roof)
         conf = build_conflicts(cands)
-        r1 = solve(roof, cands, conf, p=10_000)
-        r2 = solve(roof, cands, conf, p=10_000)
-        assert r1.panels == r2.panels                       # รันซ้ำได้ผลเดิม
-        ok, why = is_feasible(r1.panels, roof, p=10_000)    # กรรมการตรวจคำตอบ
+        r1 = solve(roof, cands, conf, PARAMS[n])
+        r2 = solve(roof, cands, conf, PARAMS[n])
+        assert r1.panels == r2.panels
+        ok, why = is_feasible(r1.panels, roof)
         assert ok, why
-        print(f"  {shape}{n} seed {seed}: วาง {len(r1.panels):3d} แผง | Z = {r1.objective:4d} | "
-              f"coverage {coverage_percent(r1.panels, roof):5.1f}% | {r1.time_s * 1000:.1f} ms")
-    print("Test 3 ผ่าน: ผลเหมือนเดิมทุกครั้ง และทุกคำตอบผ่าน is_feasible")
+        assert abs(r1.objective - objective(r1.panels, PARAMS[n])) < 1e-6
+        shaded = sum(1 for p in r1.panels if p.stopped)
+        print(f"  {shape}{n} seed {seed}: วาง {len(r1.panels):3d} แผง {count_runs(r1.panels):2d} แถวราง (โดนเงา {shaded}) | "
+              f"E = {r1.energy:9,.0f} หน่วย/ปี | NPV = {r1.objective:11,.0f} บาท | "
+              f"ลองไป {len(r1.curve) - 1} แผง | {r1.time_s:.2f} s")
+    print("Test 3 ผ่าน: ทุกคำตอบผ่าน is_feasible และรันซ้ำได้ผลเดิม")

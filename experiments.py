@@ -1,208 +1,349 @@
 """
-experiments.py — ขั้นที่ 6 Experiment and Analysis (ตัวคุมการทดลองทั้งหมด)
+experiments.py — ขั้นที่ 6 Experiment and Analysis: รันทีละโมเดล แล้วเก็บผลไว้ในโฟลเดอร์ของโมเดลนั้น
 
-เรียกใช้ทุกไฟล์ที่เขียนมา วนให้ครบทุกกรณีตาม proposal แล้วเก็บผลลง CSV
+    results/
+        greedy/   greedy_results.csv                    1 แถวต่อหลังคา
+                  figures/layout_<หลังคา>.png            รูปวางแผง (พร้อมแนวราง)
+                  figures/npv_curve_<หลังคา>.png         NPV เทียบจำนวนแผง
+        exact/    exact_results.csv                     1 แถวต่อหลังคา (optimal? + ขอบบน)
+                  figures/layout_<หลังคา>.png
+        sa/ tabu/ ga/ ga_ls/ alns/ grasp/
+                  <model>_runs.csv                      1 แถวต่อ 1 รอบการรัน (หลังคา x seed 1-30)
+                  <model>_summary.csv                   สรุปต่อหลังคา: best / mean / SD / worst / เวลา / gap / hit rate
+                  <model>_convergence.csv               NPV ระหว่างค้นหา (ไว้วาดกราฟการลู่เข้าใหม่)
+                  figures/layout_<หลังคา>.png            คำตอบที่ดีที่สุดจาก 30 รอบ
+                  figures/convergence_<หลังคา>.png       NPV ที่ดีที่สุดเทียบจำนวนรอบ (median + แถบ min–max)
 
-กรณีทดลอง:
+    <หลังคา> = <รูปร่าง><ขนาด>_<ลำดับ>_seed<seed> เช่น rect20_1_seed101
     หลังคา 4 แบบ (สี่เหลี่ยม/ตัว L x 20x20/40x40) x แบบละ 3 หลัง = 12 หลัง
-    x p 2 ค่า (50% และ 100% ของ p_max)                         = 24 กรณี
 
-ทุกกรณี:
-    1. สร้างหลังคาจาก seed -> candidates -> conflicts
-    2. Exact.max_panels  -> p_max  แล้วตั้ง p = floor(p_max/2) และ p_max
-    3. Exact.solve       -> Z* (ค่าอ้างอิง)
-    4. Greedy.solve      -> Z
-    5. ตรวจทุกคำตอบด้วย evaluate.is_feasible แล้วบันทึก Coverage, Time, Gap ลง CSV
+    <model>_summary.csv ใช้ค่าอ้างอิงจาก results/exact/exact_results.csv (ถ้ามี):
+        Exact optimal -> gap เทียบคำตอบที่ดีที่สุดจริง และนับ hit rate
+        ไม่ optimal   -> gap เทียบขอบบน (gap_to_bound)
+    จึงควรรัน exact ก่อน sa / tabu / ga / alns / grasp
 
 รัน (จากโฟลเดอร์ rooftop-solar-optimization):
-    python3 experiments.py                      # ทุกกรณี
-    python3 experiments.py --types 1 2          # เฉพาะหลังคา 20x20
-    python3 experiments.py --time-limit 600     # ให้ Exact ใช้เวลาได้นานขึ้น
+    python experiments.py --model greedy --types 1 2 3 4
+    python experiments.py --model exact  --types 1 2            # Exact ใช้กับ 20x20
+    python experiments.py --model exact  --types 3 4 --time-limit 600   # 40x40: เอาขอบบน
+    python experiments.py --model sa     --types 1 2 3 4 --runs 30
+    python experiments.py --model sa     --workers 4             # รันหลาย seed พร้อมกัน
+    python experiments.py --model tabu   --types 1 2 3 4 --runs 30 --workers 8
+    python experiments.py --model ga     --types 1 2 3 4 --workers 8     # GA ล้วน
+    python experiments.py --model ga_ls  --types 1 2 3 4 --workers 8     # GA + local search
+    python experiments.py --model alns   --types 1 2 3 4 --runs 30 --workers 8
+    python experiments.py --model grasp  --types 1 2 3 4 --runs 30 --workers 8
+    sensitivity: --export-years 20 / --run-cost 1000  (ผลไปอยู่ใน results/<model>/<tag>/)
 """
 from __future__ import annotations
 
 import argparse
 import csv
 import os
+import statistics
 import time
+from dataclasses import replace
 
-from candidates import generate_candidates        # ขั้นที่ 2: 1 แผงวางตรงไหนได้บ้าง
-from conflict import build_conflicts              # เงื่อนไขข้อ 2: แผงไหนวางพร้อมกันไม่ได้
-from evaluate import report                       # กรรมการ: ตรวจคำตอบ + Coverage / Gap
-from rooftop import ROOF_TYPES, generate_instance  # ขั้นที่ 1: สร้างหลังคาจาก seed
-from solvers import exact, greedy                 # โมเดลที่จะเปรียบเทียบ
-from tables import make_tables                    # แปลงผลดิบเป็นตารางอ่านง่าย
+from candidates import generate_candidates
+from conflict import build_conflicts
+from economics import PARAMS
+from evaluate import count_runs, optimality_gap, report
+from rooftop import ROOF_TYPES, generate_instance
+from walkway import WalkwayChecker
 
-
-# =============================================================================
-# 1) ค่าตั้งต้นของการทดลอง (มาจาก proposal — อยากเปลี่ยนการทดลองให้แก้ที่นี่ที่เดียว)
-# =============================================================================
-ROOFS_PER_TYPE = 3                        # หลังคาแบบละ 3 หลัง (seed x01, x02, x03)
-P_LEVELS = {"50%": 0.5, "100%": 1.0}      # จำนวนแผง p = 50% และ 100% ของ p_max
-
-# หัวตารางของไฟล์ CSV (1 แถว = ผลของ 1 วิธี ใน 1 กรณี)
-CSV_COLUMNS = [
-    "type", "shape", "size", "roof", "seed",   # หลังคาหลังไหน
-    "p_level", "p", "p_max", "total_good",     # ค่า p และจำนวนช่องแสงดีทั้งหมด
-    "method",                                  # วิธีที่ใช้ (exact / greedy)
-    "n_panels", "Z", "coverage_%",             # ผลลัพธ์ -> เกณฑ์ประเมินข้อ 1
-    "Z*", "gap_%",                             # เทียบกับ Exact -> เกณฑ์ประเมินข้อ 3
-    "time_s",                                  # เวลา -> เกณฑ์ประเมินข้อ 2
-    "exact_optimal",                           # Exact พิสูจน์ได้ไหมว่า Z* ดีที่สุดจริง
-]
+ROOFS_PER_TYPE = 3
+REPORT_KEYS = ("n", "runs", "kWp", "E_kWh", "self_kWh", "export_kWh", "capex", "npv", "shaded_panels")
 
 
 # =============================================================================
-# 2) run — ฟังก์ชันหลัก: วนทุกกรณีทดลอง
+# ของที่ใช้ร่วมกันทุกโมเดล
 # =============================================================================
-def run(types: list[int], time_limit: float, out_path: str,
-        fig_dir: str | None = None) -> list[dict]:
-    """
-    types      : รหัสแบบหลังคาที่จะรัน (1-4 ดู rooftop.ROOF_TYPES)
-    time_limit : เวลาสูงสุดที่ Exact ใช้ได้ต่อครั้ง (วินาที)
-    out_path   : ไฟล์ CSV ที่จะบันทึกผล
-    fig_dir    : โฟลเดอร์บันทึกรูปเทียบ Exact / Greedy ของทุกกรณี (None = ไม่วาด)
-    คืนค่า     : list ของแถวผลลัพธ์ทั้งหมด
-    """
-    rows: list[dict] = []
-    t_all = time.perf_counter()
-
-    for code in types:                                   # ชั้นที่ 1: แบบหลังคา
+def instances(types: list[int]):
+    """หลังคาทดลองทีละหลัง: (ข้อมูลหลังคา, roof)"""
+    for code in types:
         shape, n = ROOF_TYPES[code]
-        for idx in range(1, ROOFS_PER_TYPE + 1):         # ชั้นที่ 2: หลังที่ 1-3
-
-            # ---- ① เตรียมโจทย์ (ทำครั้งเดียวต่อหลังคา ใช้ร่วมกันทุก p และทุกวิธี)
-            roof, seed = generate_instance(code, idx)    # seed = รหัสแบบ x 100 + ลำดับ
-            cands = generate_candidates(roof)            # ตำแหน่งที่วางได้ทั้งหมด
-            conflicts = build_conflicts(cands)           # ใช้กับ Greedy
-
-            # ---- ② หา p_max = จำนวนแผงสูงสุดที่วางได้โดยไม่ทับกัน (ต้องรู้ก่อนถึงจะตั้ง p ได้)
-            pm = exact.max_panels(roof, cands, time_limit=time_limit)
-            if not pm.optimal:                           # หมดเวลาก่อนพิสูจน์ได้ -> เตือนไว้
-                print(f"  ! seed {seed}: p_max ยังไม่ optimal (ได้ {pm.objective}, bound {pm.bound})")
-            p_max = pm.objective
-
-            for level, frac in P_LEVELS.items():         # ชั้นที่ 3: p = 50% / 100%
-                p = int(p_max * frac)                    # int() = ปัดลง (floor) เช่น 61 x 0.5 -> 30
-
-                # ข้อมูลของกรณีนี้ ใส่ซ้ำในทุกแถวของทุกวิธี
-                base = {"type": code, "shape": shape, "size": n, "roof": idx, "seed": seed,
-                        "p_level": level, "p": p, "p_max": p_max}
-
-                # ---- ③ Exact -> Z* (คำตอบที่ดีที่สุดจริง ใช้เป็นค่าอ้างอิงของ Gap)
-                ex = exact.solve(roof, cands, p, time_limit=time_limit)
-                z_star = ex.objective
-                rows.append(_row(base, "exact", ex, roof, p, z_star, ex.optimal))
-
-                # ---- ④ Greedy (ไม่มีความสุ่ม รันครั้งเดียวพอ)
-                gr = greedy.solve(roof, cands, conflicts, p)
-                rows.append(_row(base, "greedy", gr, roof, p, z_star, ex.optimal))
-
-                # ---- ⑤ พิมพ์ความคืบหน้า + บันทึก CSV ทุกกรณี (กดหยุดกลางทางผลก็ไม่หาย)
-                _print_case(base, rows[-2:])
-                _write_csv(rows, out_path)
-
-                # ---- ⑥ รูปเทียบ Exact / Greedy บนหลังคาเดียวกัน (แบบ Fig. 7 ในเปเปอร์)
-                if fig_dir:
-                    _save_figure(fig_dir, base, roof, {"Exact": (ex, rows[-2]),
-                                                       "Greedy": (gr, rows[-1])})
-
-    print(f"\nเสร็จทั้งหมดใน {time.perf_counter() - t_all:.1f} s -> {out_path}")
-    return rows
+        for idx in range(1, ROOFS_PER_TYPE + 1):
+            roof, seed = generate_instance(code, idx)
+            yield {"type": code, "shape": shape, "size": n, "roof": idx, "seed": seed,
+                   "tag": f"{shape}{n}_{idx}_seed{seed}"}, roof
 
 
-# =============================================================================
-# 3) _row — ส่งคำตอบให้ evaluate ตรวจ แล้วจัดเป็น 1 แถวของตาราง
-# =============================================================================
-def _row(base: dict, method: str, res, roof, p: int, z_star: int,
-         exact_optimal: bool) -> dict:
-    """
-    base          : ข้อมูลของกรณี (หลังคา, seed, p ...)
-    method        : "exact" / "greedy"
-    res           : SolveResult ที่โมเดลคืนมา
-    z_star        : Z* จาก Exact
-    exact_optimal : Exact พิสูจน์ได้ไหมว่า Z* ดีที่สุดจริง (ถ้าไม่ Gap เป็นแค่ค่าประมาณ)
-    """
-    # ให้ evaluate ตรวจจากหลังคาจริง ไม่เชื่อค่าที่โมเดลส่งมา
-    info = report(res.panels, roof, p, z_star=z_star, time_s=res.time_s)
-
-    # คำตอบผิดกฎ = โมเดลมีบั๊ก ต้องหยุดทันที ก่อนตัวเลขผิดจะหลุดเข้ารายงาน
-    if not info["feasible"]:
-        raise RuntimeError(f"{method} seed {base['seed']} p={p}: {info['reason']}")
-
-    # รวม base + ผลลัพธ์ เป็น 1 แถวตาม CSV_COLUMNS
-    return {**base, "total_good": info["total_good"], "method": method,
-            "n_panels": info["n_panels"], "Z": info["Z"], "coverage_%": info["coverage_%"],
-            "Z*": z_star, "gap_%": info["gap_%"], "time_s": info["time_s"],
-            "exact_optimal": exact_optimal}
+def params_for(size: int, export_years: int | None, run_cost: float | None):
+    prm = PARAMS[size]
+    if export_years is not None:
+        prm = prm.with_export_years(export_years)
+    if run_cost is not None:
+        prm = replace(prm, cost_run=run_cost)
+    return prm
 
 
-# =============================================================================
-# 4) _save_figure — วาดรูปเทียบทุกวิธีของ 1 กรณี (ใช้ viz.plot_compare)
-# =============================================================================
-def _save_figure(fig_dir: str, base: dict, roof, results: dict) -> None:
-    """results = {"Exact": (SolveResult, แถวผล), "Greedy": (...)}
-    บันทึกเป็น figures/experiments/rect20_1_p30.png เป็นต้น"""
-    from viz import plot_compare                   # import ตอนใช้ -> รันโดยไม่วาดรูปได้แม้ไม่มี matplotlib
-
-    os.makedirs(fig_dir, exist_ok=True)
-    panels = {}
-    for name, (res, row) in results.items():
-        sub = f"{row['n_panels']} panels | coverage {row['coverage_%']:.1f}%"
-        if name != "Exact":
-            sub += f" | gap {row['gap_%']:.2f}%"
-        panels[name] = (res.panels, sub)
-    title = (f"{base['shape']} {base['size']}x{base['size']} | roof {base['roof']} "
-             f"(seed {base['seed']}) | p = {base['p']} ({base['p_level']} of p_max {base['p_max']})")
-    name = f"{base['shape']}{base['size']}_{base['roof']}_p{base['p']}.png"
-    plot_compare(roof, panels, suptitle=title, save_path=os.path.join(fig_dir, name))
+def out_dir(model: str, export_years: int | None, run_cost: float | None) -> str:
+    """results/<model>/ หรือ results/<model>/<sensitivity tag>/"""
+    parts = []
+    if export_years is not None:
+        parts.append(f"export{export_years}y")
+    if run_cost is not None:
+        parts.append(f"run{run_cost:g}")
+    path = os.path.join("results", model, *(["_".join(parts)] if parts else []))
+    os.makedirs(os.path.join(path, "figures"), exist_ok=True)
+    return path
 
 
-# =============================================================================
-# 4.1) _print_case / _write_csv — แสดงผลระหว่างรัน และบันทึกลงไฟล์
-# =============================================================================
-def _print_case(base: dict, rows: list[dict]) -> None:
-    """พิมพ์ผล 1 กรณีเป็น 1 บรรทัด เช่น
-    rect20 หลัง 1 seed 101 p= 30 ( 50%) | exact: Z=... | greedy: Z=..."""
-    head = (f"{base['shape']}{base['size']:<3} หลัง {base['roof']} seed {base['seed']} "
-            f"p={base['p']:3d} ({base['p_level']:>4})")
-    parts = [f"{r['method']}: Z={r['Z']:4d} cov={r['coverage_%']:5.1f}% "
-             f"gap={r['gap_%']:5.2f}% t={r['time_s']:.3f}s" for r in rows]
-    print(head + " | " + " | ".join(parts))
-
-
-def _write_csv(rows: list[dict], path: str) -> None:
-    """เขียนทุกแถวลง CSV ใหม่ทั้งไฟล์ (เปิดได้ด้วย Excel / Google Sheets)
-    สร้างโฟลเดอร์ results/ ให้อัตโนมัติถ้ายังไม่มี"""
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+def write_csv(rows: list[dict], path: str) -> None:
+    """เขียน CSV โดยเก็บแถวของหลังคาอื่นที่มีอยู่แล้วไว้ (รันทีละแบบหลังคาได้ ผลไม่ทับกัน)"""
+    if not rows:
+        return
+    if os.path.exists(path):
+        mine = {str(r["seed"]) for r in rows}
+        with open(path, encoding="utf-8") as f:
+            old = [r for r in csv.DictReader(f) if r.get("seed") not in mine]
+        rows = sorted(old + rows, key=lambda r: (int(r["seed"]), int(r.get("run_seed") or 0),
+                                                 int(r.get("iter") or 0)))
+    cols = list(rows[0].keys())
+    for r in rows[1:]:
+        cols += [k for k in r if k not in cols]
     with open(path, "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=CSV_COLUMNS)
+        w = csv.DictWriter(f, fieldnames=cols)
         w.writeheader()
         w.writerows(rows)
 
 
+def checked(panels, roof, prm, checker, time_s, who: str) -> dict:
+    """ตรวจคำตอบด้วย evaluate (กรรมการกลาง) แล้วคืนตัวเลขที่ใช้ลง CSV"""
+    info = report(panels, roof, prm, time_s=time_s, checker=checker)
+    if not info["feasible"]:
+        raise RuntimeError(f"{who}: คำตอบผิดเงื่อนไข — {info['reason']}")
+    return {k: info[k] for k in REPORT_KEYS} | {"time_s": info["time_s"]}
+
+
+def sub(panels, value) -> str:
+    return f"{len(panels)} panels | {count_runs(panels)} rail runs | NPV {value:,.0f} THB"
+
+
+def roof_title(base: dict) -> str:
+    return f"{base['shape']} {base['size']}x{base['size']} | roof {base['roof']} (seed {base['seed']})"
+
+
 # =============================================================================
-# 5) จุดเริ่มโปรแกรม — อ่านตัวเลือกจาก command line แล้วรัน
+# Greedy
+# =============================================================================
+def run_greedy(types, folder, prm_of, figures: bool) -> None:
+    from solvers import greedy
+    from viz import plot_layout, plot_npv_curve
+    rows = []
+    for base, roof in instances(types):
+        prm = prm_of(base["size"])
+        cands = generate_candidates(roof)
+        conf = build_conflicts(cands)
+        checker = WalkwayChecker(roof)
+        res = greedy.solve(roof, cands, conf, prm, checker=checker)
+        rows.append({**base, **checked(res.panels, roof, prm, checker, res.time_s, f"greedy {base['tag']}")})
+        print(f"{base['tag']:<20} Greedy {sub(res.panels, res.objective)} | {res.time_s:.2f} s")
+        if figures:
+            fig = os.path.join(folder, "figures")
+            plot_layout(roof, res.panels, f"Greedy | {roof_title(base)}\n{sub(res.panels, res.objective)}",
+                        os.path.join(fig, f"layout_{base['tag']}.png"))
+            long = greedy.solve(roof, cands, conf, prm, checker=checker, max_panels=10_000)
+            plot_npv_curve(long.curve, prm, title=f"Greedy NPV vs panels | {roof_title(base)}",
+                           save_path=os.path.join(fig, f"npv_curve_{base['tag']}.png"))
+        write_csv(rows, os.path.join(folder, "greedy_results.csv"))
+
+
+# =============================================================================
+# Exact
+# =============================================================================
+def default_backend() -> str:
+    try:
+        import ortools  # noqa: F401
+        return "cpsat"
+    except ImportError:
+        return "highs"
+
+
+def run_exact(types, folder, prm_of, figures: bool, time_limit: float, backend: str) -> None:
+    from solvers import exact, greedy
+    from viz import plot_layout
+    rows = []
+    for base, roof in instances(types):
+        prm = prm_of(base["size"])
+        cands = generate_candidates(roof)
+        checker = WalkwayChecker(roof)
+        warm = greedy.solve(roof, cands, build_conflicts(cands), prm, checker=checker).panels
+        res = exact.solve(roof, cands, prm, time_limit=time_limit, backend=backend, warm_start=warm)
+        info = (checked(res.panels, roof, prm, checker, res.time_s, f"exact {base['tag']}")
+                if res.panels else {k: "" for k in REPORT_KEYS} | {"time_s": round(res.time_s, 4)})
+        bound = res.bound if res.bound is not None else ""
+        rows.append({**base, **info, "optimal": res.optimal, "bound": round(bound) if bound != "" else "",
+                     "gap_to_bound_%": (round(optimality_gap(res.objective, res.bound), 3)
+                                        if res.panels and res.bound else ""),
+                     "backend": backend, "time_limit_s": time_limit, "status": res.status})
+        flag = "optimal" if res.optimal else "ยังไม่ optimal"
+        print(f"{base['tag']:<20} Exact  {sub(res.panels, res.objective)} | {flag} | "
+              f"bound {bound if bound == '' else f'{bound:,.0f}'} | {res.time_s:.1f} s")
+        if figures:
+            if res.panels:
+                tag = "optimal" if res.optimal else f"best found in {time_limit:.0f} s (not optimal)"
+                title = f"Exact ({tag}) | {roof_title(base)}\n{sub(res.panels, res.objective)}"
+            else:
+                title = f"Exact: no solution in {time_limit:.0f} s | {roof_title(base)}"
+            plot_layout(roof, res.panels, title, os.path.join(folder, "figures", f"layout_{base['tag']}.png"))
+        write_csv(rows, os.path.join(folder, "exact_results.csv"))
+
+
+# =============================================================================
+# SA / Tabu / GA / ALNS / GRASP (metaheuristic ที่รันหลาย seed)
+# =============================================================================
+META = {"sa": ("SA", "#1baf7a"), "tabu": ("Tabu", "#eda100"),     # ชื่อ + สีในกราฟ
+        "ga": ("GA", "#e87ba4"), "ga_ls": ("GA+LS", "#008300"), "alns": ("ALNS", "#7b5cd6"),
+        "grasp": ("GRASP", "#8a6d3b")}
+
+
+def _meta_job(args):
+    """1 รอบของ metaheuristic (แยกเป็นฟังก์ชันระดับบนสุด เพื่อรันหลาย process ได้)"""
+    model, code, idx, run_seed, export_years, run_cost, max_iter = args
+    from solvers import alns, ga, grasp, greedy, sa, tabu
+    solver = {"sa": sa, "tabu": tabu, "ga": ga, "ga_ls": ga, "alns": alns, "grasp": grasp}[model]
+    roof, _ = generate_instance(code, idx)
+    size = ROOF_TYPES[code][1]
+    prm = params_for(size, export_years, run_cost)
+    cands = generate_candidates(roof)
+    conf = build_conflicts(cands)
+    checker = WalkwayChecker(roof)
+    t0 = time.perf_counter()
+    init = greedy.solve(roof, cands, conf, prm, checker=checker).panels       # เวลารวม Greedy ด้วย
+    if solver is ga:                                   # GA ล้วน / GA + local search
+        sp = ga.default_params(size, local=(model == "ga_ls"))
+        if max_iter:
+            sp = replace(sp, max_gen=max_iter)            # GA: --max-iter = จำนวนรุ่น
+    else:
+        sp = solver.default_params(size)
+        if max_iter:
+            sp = replace(sp, max_iter=max_iter)            # SA / Tabu: iteration, ALNS: รอบ destroy+repair, GRASP: จำนวนครั้งที่สร้างคำตอบใหม่
+    res = solver.solve(roof, cands, conf, prm, seed=run_seed, params=sp, checker=checker, init_panels=init)
+    total = time.perf_counter() - t0
+    info = report(res.panels, roof, prm, time_s=total, checker=checker)
+    if not info["feasible"]:
+        raise RuntimeError(f"{model} {code}-{idx} seed {run_seed}: {info['reason']}")
+    return run_seed, res.panels, info, res.curve, res.status
+
+
+def load_reference(model_folder_of_exact: str) -> dict[int, dict]:
+    """seed หลังคา -> ผลของ Exact (ถ้ามีไฟล์)"""
+    path = os.path.join(model_folder_of_exact, "exact_results.csv")
+    if not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as f:
+        return {int(r["seed"]): r for r in csv.DictReader(f)}
+
+
+def run_meta(model, types, folder, prm_of, figures: bool, n_runs: int, workers: int,
+             export_years, run_cost, max_iter) -> None:
+    """SA / Tabu / GA / ALNS / GRASP: รัน n_runs รอบ (seed 1..n_runs) ต่อหลังคา แล้วสรุป best / mean / SD / gap / hit rate"""
+    from solvers import greedy
+    from viz import plot_convergence, plot_layout
+    name, color = META[model]
+    exact_ref = load_reference(folder.replace(os.path.join("results", model), os.path.join("results", "exact")))
+    run_rows, summary, conv_rows = [], [], []
+    for base, roof in instances(types):
+        prm = prm_of(base["size"])
+        cands = generate_candidates(roof)
+        g = greedy.solve(roof, cands, build_conflicts(cands), prm)
+        jobs = [(model, base["type"], base["roof"], s, export_years, run_cost, max_iter)
+                for s in range(1, n_runs + 1)]
+        if workers > 1:
+            from concurrent.futures import ProcessPoolExecutor
+            with ProcessPoolExecutor(workers) as ex:
+                results = list(ex.map(_meta_job, jobs))
+        else:
+            results = [_meta_job(j) for j in jobs]
+
+        # ---- ค่าอ้างอิง
+        ref = exact_ref.get(base["seed"])
+        ref_val, ref_kind = None, ""
+        if ref and str(ref["optimal"]) == "True" and ref["npv"] != "":
+            ref_val, ref_kind = float(ref["npv"]), "exact_optimal"
+        elif ref and ref["bound"] != "":
+            ref_val, ref_kind = float(ref["bound"]), "exact_bound"
+
+        vals = []
+        for run_seed, panels, info, curve, status in results:
+            vals.append(info["npv"])
+            row = {**base, "run_seed": run_seed, **{k: info[k] for k in REPORT_KEYS},
+                   "time_s": info["time_s"], "greedy_npv": round(g.objective)}
+            if ref_val is not None:
+                row["gap_%"] = round(optimality_gap(info["npv"], ref_val), 3)
+                row["ref"] = ref_kind
+            run_rows.append(row)
+            conv_rows += [{"seed": base["seed"], "tag": base["tag"], "run_seed": run_seed, "iter": c[0], "time_s": round(c[1], 4),
+                           "npv_current": round(c[2]), "npv_best": round(c[3])} for c in curve]
+
+        best_seed, best_panels, best_info, _, _ = max(results, key=lambda r: r[2]["npv"])
+        times = [r[2]["time_s"] for r in results]
+        srow = {**base, "runs": n_runs, "greedy_npv": round(g.objective),
+                "best_npv": max(vals), "mean_npv": round(statistics.mean(vals)),
+                "sd_npv": round(statistics.stdev(vals)) if len(vals) > 1 else 0,
+                "worst_npv": min(vals), "best_n": best_info["n"], "best_rail_runs": best_info["runs"],
+                "best_run_seed": best_seed, "mean_time_s": round(statistics.mean(times), 3),
+                "improve_over_greedy_%": round(100 * (statistics.mean(vals) - g.objective) / abs(g.objective), 3),
+                "ref": ref_kind, "ref_npv": round(ref_val) if ref_val is not None else ""}
+        if ref_val is not None:
+            srow["gap_best_%"] = round(optimality_gap(max(vals), ref_val), 3)
+            srow["gap_mean_%"] = round(optimality_gap(statistics.mean(vals), ref_val), 3)
+            if ref_kind == "exact_optimal":
+                srow["hit_rate_%"] = round(100 * sum(v >= ref_val - 1 for v in vals) / len(vals), 1)
+        summary.append(srow)
+
+        hit = f" | hit {srow['hit_rate_%']:.0f}%" if "hit_rate_%" in srow else ""
+        gap = f" | gap best {srow['gap_best_%']:.2f}% mean {srow['gap_mean_%']:.2f}% ({ref_kind})" \
+            if ref_val is not None else ""
+        print(f"{base['tag']:<20} {name} x{n_runs}: best {srow['best_npv']:,} mean {srow['mean_npv']:,} "
+              f"SD {srow['sd_npv']:,} | Greedy {g.objective:,.0f}{gap}{hit} | {srow['mean_time_s']:.1f} s/รอบ")
+
+        if figures:
+            fig = os.path.join(folder, "figures")
+            plot_layout(roof, best_panels,
+                        f"{name} best of {n_runs} runs (seed {best_seed}) | {roof_title(base)}\n"
+                        f"{sub(best_panels, best_info['npv'])}",
+                        os.path.join(fig, f"layout_{base['tag']}.png"))
+            refs = {"Greedy": g.objective}
+            if ref_val is not None:
+                refs["Exact optimum" if ref_kind == "exact_optimal" else "Exact upper bound"] = ref_val
+            plot_convergence([r[3] for r in results], f"{name} convergence | {roof_title(base)}",
+                             os.path.join(fig, f"convergence_{base['tag']}.png"), refs=refs,
+                             color=color, label=name)
+
+        write_csv(run_rows, os.path.join(folder, f"{model}_runs.csv"))
+        write_csv(summary, os.path.join(folder, f"{model}_summary.csv"))
+        write_csv(conv_rows, os.path.join(folder, f"{model}_convergence.csv"))
+
+
 # =============================================================================
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--types", type=int, nargs="+", default=list(ROOF_TYPES),
-                    help="รหัสแบบหลังคาที่จะรัน (1-4) ค่าเริ่มต้น = ทุกแบบ")
-    ap.add_argument("--time-limit", type=float, default=300.0,
-                    help="เวลาสูงสุดของ Exact ต่อครั้ง (วินาที)")
-    ap.add_argument("--out", default=os.path.join("results", "exact_greedy.csv"),
-                    help="ไฟล์ CSV ที่จะบันทึกผล")
-    ap.add_argument("--no-figures", action="store_true",
-                    help="ไม่ต้องวาดรูป (รันเร็วขึ้น)")
-    args = ap.parse_args()
+    ap.add_argument("--model", choices=["greedy", "exact", "sa", "tabu", "ga", "ga_ls", "alns", "grasp"], required=True)
+    ap.add_argument("--types", type=int, nargs="+", default=[1, 2],
+                    help="รหัสแบบหลังคา 1-4 (1 rect20, 2 L20, 3 rect40, 4 L40) ค่าเริ่มต้น 1 2")
+    ap.add_argument("--time-limit", type=float, default=300.0, help="Exact: เวลาสูงสุดต่อหลัง (วินาที)")
+    ap.add_argument("--backend", choices=["cpsat", "highs"], default=None, help="Exact: solver")
+    ap.add_argument("--runs", type=int, default=30, help="SA/Tabu/GA/ALNS/GRASP: จำนวนรอบ (seed 1..runs) ต่อหลังคา")
+    ap.add_argument("--workers", type=int, default=1, help="SA/Tabu/GA/ALNS/GRASP: จำนวน process ที่รันพร้อมกัน")
+    ap.add_argument("--max-iter", type=int, default=None,
+                    help="SA/Tabu: จำนวน iteration, GA: จำนวนรุ่น, ALNS: จำนวนรอบ destroy+repair, GRASP: จำนวนครั้งที่สร้างคำตอบใหม่ ภายใน 1 รอบ (ไม่ใส่ = ค่าตามขนาดหลังคา)")
+    ap.add_argument("--export-years", type=int, default=None, help="sensitivity: สัญญาขายคืน (ปี)")
+    ap.add_argument("--run-cost", type=float, default=None, help="sensitivity: ค่าแถวราง (บาท)")
+    ap.add_argument("--no-figures", action="store_true")
+    a = ap.parse_args()
 
-    fig_dir = None if args.no_figures else os.path.join("figures", "experiments")
-    if fig_dir:                                  # ไม่มี matplotlib -> เตือนแล้วรันต่อโดยไม่วาดรูป
-        try:
-            import matplotlib  # noqa: F401
-        except ImportError:
-            print("! ไม่พบ matplotlib -> ข้ามการวาดรูป "
-                  "(ติดตั้งด้วย: python3 -m pip install matplotlib)")
-            fig_dir = None
-    run(args.types, args.time_limit, args.out, fig_dir)
-    make_tables(args.out)        # สร้างตารางอ่านง่าย (tables.py)
+    folder = out_dir(a.model, a.export_years, a.run_cost)
+    prm_of = lambda size: params_for(size, a.export_years, a.run_cost)   # noqa: E731
+    t_all = time.perf_counter()
+    if a.model == "greedy":
+        run_greedy(a.types, folder, prm_of, not a.no_figures)
+    elif a.model == "exact":
+        backend = a.backend or default_backend()
+        print(f"Exact backend = {backend}")
+        run_exact(a.types, folder, prm_of, not a.no_figures, a.time_limit, backend)
+    else:
+        run_meta(a.model, a.types, folder, prm_of, not a.no_figures, a.runs, a.workers,
+                 a.export_years, a.run_cost, a.max_iter)
+    print(f"\nเสร็จใน {time.perf_counter() - t_all:.1f} s -> {folder}/")

@@ -64,7 +64,7 @@ def build_conflicts(cands: list[Panel]) -> list[set[int]]:
     วิธีคิด: แผง 2 แผงทับกัน <=> มีช่องร่วมกันอย่างน้อย 1 ช่อง
     ดังนั้นไล่ทีละช่อง แล้วจับทุกคู่ของแผงที่ครอบช่องเดียวกันมาเป็น conflict
 
-    เร็วกว่าการเทียบทุกคู่ด้วย overlaps() (n^2 คู่ — หลังคา 40x40 มี ~2,300 แผง
+    เร็วกว่าการเทียบทุกคู่ด้วย overlaps() (n^2 คู่ — หลังคา 40x40 มี ~2,200 แผง
     = 2.6 ล้านคู่) เพราะเทียบเฉพาะแผงที่อยู่ใกล้กันจริง ๆ
     """
     conflicts: list[set[int]] = [set() for _ in cands]
@@ -93,18 +93,17 @@ if __name__ == "__main__":
     from candidates import generate_candidates
     from rooftop import OBSTACLE, SHADE, generate_instance, make_rect_roof
 
-    # Test 1: overlaps กรณีพื้นฐาน
-    a = Panel(0, 0, 3, 2, 6)                      # แนวตั้ง แถว 0-2 คอลัมน์ 0-1
-    assert overlaps(a, Panel(1, 1, 2, 3, 6))      # ทับมุม
-    assert overlaps(a, Panel(0, 0, 2, 3, 6))      # มุมเดียวกัน คนละแนว
-    assert not overlaps(a, Panel(3, 0, 3, 2, 6))  # ชิดด้านล่างพอดี
-    assert not overlaps(a, Panel(0, 2, 3, 2, 6))  # ชิดด้านขวาพอดี
-    assert not overlaps(a, Panel(3, 2, 2, 3, 6))  # ชิดทแยงมุม
+    # Test 1: overlaps กรณีพื้นฐาน (แผง 4x2)
+    a = Panel(0, 0, 4, 2)                         # แนวตั้ง แถว 0-3 คอลัมน์ 0-1
+    assert overlaps(a, Panel(3, 1, 2, 4))         # ทับมุมล่างขวา
+    assert overlaps(a, Panel(0, 0, 2, 4))         # มุมเดียวกัน คนละแนว
+    assert not overlaps(a, Panel(4, 0, 4, 2))     # ชิดด้านล่างพอดี
+    assert not overlaps(a, Panel(0, 2, 4, 2))     # ชิดด้านขวาพอดี
+    assert not overlaps(a, Panel(4, 2, 2, 4))     # ชิดทแยงมุม
     print("Test 1 ผ่าน: overlaps แยก 'ทับ' กับ 'ชิดกัน' ได้ถูกต้อง")
 
     # Test 2: overlaps ต้องสมมาตร และตรงกับการเทียบ cells() จริง
-    roof = make_rect_roof(8)
-    cands = generate_candidates(roof)
+    cands = generate_candidates(make_rect_roof(10))
     for p in cands:
         for q in cands:
             truth = bool(set(p.cells()) & set(q.cells()))
@@ -114,9 +113,9 @@ if __name__ == "__main__":
     # Test 3: build_conflicts ต้องตรงกับการเทียบทุกคู่ด้วย overlaps (หลังคาสุ่ม 5 หลัง)
     rng = np.random.default_rng(3)
     for t in range(5):
-        roof = make_rect_roof(10)
-        roof[rng.random(roof.shape) < 0.15] = SHADE
-        roof[rng.random(roof.shape) < 0.05] = OBSTACLE
+        roof = make_rect_roof(12)
+        roof[rng.random(roof.shape) < 0.10] = SHADE
+        roof[rng.random(roof.shape) < 0.03] = OBSTACLE
         cands = generate_candidates(roof)
         conf = build_conflicts(cands)
         for i, p in enumerate(cands):
@@ -124,17 +123,15 @@ if __name__ == "__main__":
             assert conf[i] == expect, (t, i)
     print("Test 3 ผ่าน: build_conflicts ตรงกับการเทียบทุกคู่ (5 หลังคาสุ่ม)")
 
-    # Test 4: แผงตั้งกลางหลังคาที่ไม่มีอะไรกีดขวาง ต้อง conflict กับ 30 แผงพอดี
-    # แผงตั้ง 3x2 จะทับกับ: แผงตั้งที่เลื่อน ±2 แถว x ±1 คอลัมน์ (5x3 - ตัวเอง = 14)
-    #                       + แผงนอนที่เลื่อนแถว -1..+2 x คอลัมน์ -2..+1 (4x4 = 16)  -> 30
-    roof = make_rect_roof(12)
-    cands = generate_candidates(roof)
+    # Test 4: แผงตั้งกลางหลังคาโล่ง conflict กับ 45 แผง
+    #   แผงตั้ง 4x2 ที่เลื่อน ±3 แถว x ±1 คอลัมน์ = 7x3 - ตัวเอง = 20
+    #   แผงนอน 2x4 ที่เลื่อนแถว -1..+3 x คอลัมน์ -3..+1 = 5x5       = 25   -> 45
+    cands = generate_candidates(make_rect_roof(14))
     conf = build_conflicts(cands)
-    i = cands.index(Panel(5, 5, 3, 2, 6))
-    assert len(conf[i]) == 30, len(conf[i])
-    print("Test 4 ผ่าน: แผงตั้งกลางหลังคา conflict กับ 30 แผง (ตั้ง 14 + นอน 16)")
+    i = cands.index(Panel(5, 5, 4, 2))
+    assert len(conf[i]) == 45, len(conf[i])
+    print("Test 4 ผ่าน: แผงตั้งกลางหลังคา conflict กับ 45 แผง (ตั้ง 20 + นอน 25)")
 
-    # สรุปของหลังคาทดลอง
     print()
     for code in (1, 2, 3, 4):
         roof, seed = generate_instance(code, 1)
